@@ -84,3 +84,48 @@ export function encodePhotoRendition(
   }
   return result;
 }
+
+/**
+ * Validate an existing sidecar from its bytes, not its Storage MIME metadata.
+ * MagickImageInfo checks the JPEG header while ImageMagick.read forces a full
+ * pixel decode, so truncated or non-decodable sidecars are never accepted.
+ */
+export function validatePhotoRendition(
+  source: Uint8Array,
+  kind: PhotoRenditionKind,
+) {
+  const spec = PHOTO_RENDITION_SPECS.find((item) => item.kind === kind);
+  if (!spec) throw new Error("Unsupported photo rendition kind.");
+  if (!source.byteLength) throw new Error("Rendition bytes are empty.");
+
+  let format: MagickFormat;
+  let infoWidth: number;
+  let infoHeight: number;
+  let decoded: { width: number; height: number };
+  try {
+    const info = MagickImageInfo.create(source);
+    format = info.format;
+    infoWidth = info.width;
+    infoHeight = info.height;
+    decoded = ImageMagick.read(source, (image) => ({
+      width: image.width,
+      height: image.height,
+    }));
+  } catch {
+    throw new Error("Existing rendition is not a decodable JPEG.");
+  }
+
+  const width = infoWidth;
+  const height = infoHeight;
+  if (
+    format !== MagickFormat.Jpeg || width < 1 || height < 1 ||
+    width * height > MAX_IMAGE_PIXELS || decoded.width !== width ||
+    decoded.height !== height
+  ) {
+    throw new Error("Existing rendition has invalid JPEG dimensions.");
+  }
+  if (Math.max(width, height) > spec.maxEdge) {
+    throw new Error("Existing rendition exceeds its maximum edge.");
+  }
+  return { width, height };
+}

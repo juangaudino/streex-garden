@@ -1,31 +1,50 @@
+import postgres from "npm:postgres@3.4.7";
 import { createClient } from "npm:@supabase/supabase-js@2.115.0";
 import {
   inspectPhotoFolder,
+  PHOTO_RENDITION_SPECS,
   photoRenditionPath,
   selectBackfillPhotos,
 } from "../_shared/photo-rendition-spec.mjs";
 import {
   encodePhotoRendition,
   initializePhotoRenditionEncoder,
+  validatePhotoRendition,
 } from "../_shared/photo-rendition-image.ts";
+import {
+  BACKFILL_MEDIA_SCOPES,
+  canaryAfterBaselineMatches,
+  canaryBaselineMatches,
+  confirmationSecretMatches,
+  EXPECTED_PROJECT_REF,
+  isPinnedDatabaseUrl,
+  parseBackfillRequest,
+  resumeBaselineIsSafe,
+  sha256Json,
+  VERIFIED_OWNER_ID,
+} from "./backfill-contract.ts";
 
-const EXPECTED_PROJECT_REF = "sabulxbfdimoqnbgnmso";
-const VERIFIED_OWNER_ID = "361520ad-09bf-4901-a391-871eeb704e37";
 const BUCKET = "garden-originals";
 const CONFIRMATION_ENV = "GARDEN_PHOTO_RENDITION_BACKFILL_CONFIRMATION";
-const REQUIRED_CONFIRMATION =
-  "run_user_zero_historical_photo_rendition_backfill";
+const PHASE_ENV = "GARDEN_PHOTO_RENDITION_BACKFILL_PHASE";
 const WEB_ORIGIN = "https://garden.getstreex.com";
 const MAX_BATCH_SIZE = 3;
-const DEFAULT_BATCH_SIZE = 1;
 const MAX_MANIFEST_PHOTOS = 500;
-const LIST_CONCURRENCY = 4;
+const INVENTORY_CONCURRENCY = 8;
+const BACKFILL_MEDIA_SCOPE_SET = new Set<string>(BACKFILL_MEDIA_SCOPES);
 
 type PhotoManifestEntry = {
   id: string;
+  owner_id: string;
   storage_path: string;
   upload_status: string;
-  checksum_sha256?: string | null;
+  checksum_sha256: string | null;
+  media_scope: string;
+};
+
+type StorageObject = {
+  name: string;
+  metadata: Record<string, unknown> | null;
 };
 
 type InventoryEntry = {
@@ -33,8 +52,49 @@ type InventoryEntry = {
   status: string;
   missingKinds?: string[];
   invalidKinds?: string[];
+  invalidReasons?: Record<string, string>;
+  verifiedRenditions?: Record<
+    string,
+    { width: number; height: number; bytes: number }
+  >;
 };
+
+type InventoryCounts = {
+  uploaded: number;
+  pending: number;
+  withOriginal: number;
+  complete: number;
+  eligible: number;
+  missingBoth: number;
+  partial: number;
+  missingOriginal: number;
+  malformed: number;
+  otherStatus: number;
+};
+
+type SqlTag = {
+  (
+    strings: TemplateStringsArray,
+    ...values: unknown[]
+  ): Promise<Record<string, unknown>[]>;
+  begin<T>(callback: (transaction: SqlTag) => Promise<T>): Promise<T>;
+  end(options?: { timeout?: number }): Promise<void>;
+};
+
 type GardenSupabaseClient = Pick<ReturnType<typeof createClient>, "storage">;
+
+type DatabaseSnapshot = {
+  manifest: PhotoManifestEntry[];
+  statuses: Record<string, number>;
+  storageObjects: StorageObject[];
+  canonicalFingerprint: string;
+};
+
+type FreshInventory = {
+  entries: InventoryEntry[];
+  counts: InventoryCounts;
+  canonicalFingerprint: string;
+};
 
 class BackfillFailure extends Error {
   code: string;
@@ -46,7 +106,7 @@ class BackfillFailure extends Error {
 
 const corsHeaders = (origin: string | null) => ({
   "Access-Control-Allow-Headers":
-    "authorization, apikey, content-type, x-client-info, x-garden-photo-backfill-confirmation",
+    "apikey, content-type, x-client-info, x-garden-photo-backfill-confirmation",
   "Access-Control-Allow-Methods": "POST, OPTIONS",
   ...(origin === WEB_ORIGIN
     ? { "Access-Control-Allow-Origin": WEB_ORIGIN }
@@ -63,26 +123,20 @@ function json(body: unknown, status = 200, origin: string | null = null) {
   });
 }
 
-function isUuid(value: unknown): value is string {
-  return typeof value === "string" &&
-    /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
-      .test(value);
+function projectIsExpected(url: string) {
+  try {
+    return new URL(url).hostname === `${EXPECTED_PROJECT_REF}.supabase.co`;
+  } catch {
+    return false;
+  }
 }
 
-async function sameSecret(expected: string, supplied: string) {
-  if (expected.length < 32 || supplied.length !== expected.length) return false;
-  const encoder = new TextEncoder();
-  const [left, right] = await Promise.all([
-    crypto.subtle.digest("SHA-256", encoder.encode(expected)),
-    crypto.subtle.digest("SHA-256", encoder.encode(supplied)),
-  ]);
-  const a = new Uint8Array(left);
-  const b = new Uint8Array(right);
-  let difference = 0;
-  for (let index = 0; index < a.length; index += 1) {
-    difference |= a[index]! ^ b[index]!;
-  }
-  return difference === 0;
+function parentPath(path: string) {
+  return path.slice(0, path.lastIndexOf("/"));
+}
+
+function basename(path: string) {
+  return path.slice(path.lastIndexOf("/") + 1);
 }
 
 async function mapWithConcurrency<T, R>(
@@ -105,18 +159,6 @@ async function mapWithConcurrency<T, R>(
   return results;
 }
 
-function parentPath(path: string) {
-  return path.slice(0, path.lastIndexOf("/"));
-}
-
-function projectIsExpected(url: string) {
-  try {
-    return new URL(url).hostname === EXPECTED_PROJECT_REF + ".supabase.co";
-  } catch {
-    return false;
-  }
-}
-
 async function sha256Hex(bytes: Uint8Array) {
   const digest = await crypto.subtle.digest(
     "SHA-256",
@@ -131,25 +173,304 @@ async function sha256Hex(bytes: Uint8Array) {
   ).join("");
 }
 
-async function refreshFolderInventory(
+async function readDatabaseSnapshot(db: SqlTag): Promise<DatabaseSnapshot> {
+  try {
+    return await db.begin(async (transaction) => {
+      await transaction`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`;
+
+      // This is the sole canonical manifest path: fixed owner, uploaded only,
+      // and the same four media scopes used by garden_get_home_media.
+      const manifestRows = await transaction`
+        select id::text as id, owner_id::text as owner_id, storage_path,
+               upload_status, checksum_sha256, media_scope
+        from garden.photos
+        where owner_id = ${VERIFIED_OWNER_ID}::uuid
+          and upload_status = 'uploaded'
+          and media_scope in (
+            ${BACKFILL_MEDIA_SCOPES[0]}, ${BACKFILL_MEDIA_SCOPES[1]},
+            ${BACKFILL_MEDIA_SCOPES[2]}, ${BACKFILL_MEDIA_SCOPES[3]}
+          )
+        order by id
+      `;
+
+      const statusRows = await transaction`
+        select upload_status, count(*)::int as count
+        from garden.photos
+        where owner_id = ${VERIFIED_OWNER_ID}::uuid
+          and media_scope in (
+            ${BACKFILL_MEDIA_SCOPES[0]}, ${BACKFILL_MEDIA_SCOPES[1]},
+            ${BACKFILL_MEDIA_SCOPES[2]}, ${BACKFILL_MEDIA_SCOPES[3]}
+          )
+        group by upload_status
+      `;
+
+      // Read only Storage objects linked to this exact uploaded manifest and
+      // its two sibling rendition paths. Bytes are decoded before trust.
+      const objectRows = await transaction`
+        select o.name, o.metadata
+        from garden.photos p
+        join storage.objects o
+          on o.bucket_id = ${BUCKET}
+         and o.name in (
+           p.storage_path,
+           regexp_replace(p.storage_path, '/[^/]+$', '') || '/preview.jpg',
+           regexp_replace(p.storage_path, '/[^/]+$', '') || '/display.jpg'
+         )
+        where p.owner_id = ${VERIFIED_OWNER_ID}::uuid
+          and p.upload_status = 'uploaded'
+          and p.media_scope in (
+            ${BACKFILL_MEDIA_SCOPES[0]}, ${BACKFILL_MEDIA_SCOPES[1]},
+            ${BACKFILL_MEDIA_SCOPES[2]}, ${BACKFILL_MEDIA_SCOPES[3]}
+          )
+      `;
+
+      // Hash every canonical photo and event row for a before/after canary
+      // check. Neither table is ever written by this function.
+      const photoSnapshot = await transaction`
+        select coalesce(jsonb_agg(to_jsonb(p) order by p.id), '[]'::jsonb) as rows
+        from garden.photos p
+        where p.owner_id = ${VERIFIED_OWNER_ID}::uuid
+      `;
+      const eventSnapshot = await transaction`
+        select coalesce(jsonb_agg(to_jsonb(e) order by e.id), '[]'::jsonb) as rows
+        from garden.events e
+        where e.owner_id = ${VERIFIED_OWNER_ID}::uuid
+      `;
+
+      const statuses: Record<string, number> = {};
+      for (const row of statusRows) {
+        statuses[String(row.upload_status)] = Number(row.count);
+      }
+      const photos = photoSnapshot[0]?.rows ?? [];
+      const events = eventSnapshot[0]?.rows ?? [];
+
+      return {
+        manifest: manifestRows as unknown as PhotoManifestEntry[],
+        statuses,
+        storageObjects: objectRows as unknown as StorageObject[],
+        canonicalFingerprint: await sha256Json({ photos, events }),
+      };
+    });
+  } catch {
+    throw new BackfillFailure("read_only_database_inventory_unavailable");
+  }
+}
+
+function folderObjects(
+  photo: PhotoManifestEntry,
+  storageObjectsByName: Map<string, StorageObject>,
+) {
+  const prefix = `${parentPath(photo.storage_path)}/`;
+  const expectedNames = [
+    basename(photo.storage_path),
+    "preview.jpg",
+    "display.jpg",
+  ];
+  return expectedNames.flatMap((name) => {
+    const item = storageObjectsByName.get(prefix + name);
+    return item ? [{ name, metadata: item.metadata }] : [];
+  });
+}
+
+async function downloadStorageObject(
+  adminClient: GardenSupabaseClient,
+  path: string,
+) {
+  const { data, error } = await adminClient.storage.from(BUCKET).download(path);
+  if (error || !data) return null;
+  return new Uint8Array(await data.arrayBuffer());
+}
+
+async function inspectPhotoBytes(
   adminClient: GardenSupabaseClient,
   photo: PhotoManifestEntry,
-) {
-  const { data, error } = await adminClient.storage.from(BUCKET).list(
-    parentPath(photo.storage_path),
-    {
-      limit: 1000,
-      sortBy: { column: "name", order: "asc" },
-    },
+  objects: Array<{ name: string; metadata: Record<string, unknown> | null }>,
+): Promise<InventoryEntry> {
+  const structural = inspectPhotoFolder(photo, objects);
+  if (structural.status === "invalid_existing_rendition") {
+    const byName = new Map(objects.map((object) => [object.name, object]));
+    const invalidReasons: Record<string, string> = {};
+    for (const kind of structural.invalidKinds ?? []) {
+      const path = photoRenditionPath(
+        photo.storage_path,
+        kind as "preview" | "display",
+      );
+      const metadata = byName.get(basename(path))?.metadata;
+      const mime = String(metadata?.mimetype ?? metadata?.contentType ?? "")
+        .toLowerCase();
+      const size = Number(metadata?.size ?? metadata?.contentLength);
+      invalidReasons[kind] = mime !== "image/jpeg"
+        ? "sidecar_mime_not_jpeg"
+        : !Number.isFinite(size) || size < 1
+        ? "sidecar_size_invalid"
+        : "sidecar_metadata_invalid";
+    }
+    return { photo, ...structural, invalidReasons };
+  }
+  if (structural.status !== "complete" && structural.status !== "needs_work") {
+    return { photo, ...structural };
+  }
+
+  const names = new Set(objects.map((object) => object.name));
+  const verifiedRenditions: NonNullable<InventoryEntry["verifiedRenditions"]> =
+    {};
+  for (const spec of PHOTO_RENDITION_SPECS) {
+    const path = photoRenditionPath(photo.storage_path, spec.kind);
+    if (!names.has(basename(path))) continue;
+    const bytes = await downloadStorageObject(adminClient, path);
+    if (!bytes) {
+      return {
+        photo,
+        status: "invalid_existing_rendition",
+        invalidKinds: [spec.kind],
+        invalidReasons: { [spec.kind]: "sidecar_download_failed" },
+      };
+    }
+    try {
+      const dimensions = validatePhotoRendition(
+        bytes,
+        spec.kind as "preview" | "display",
+      );
+      verifiedRenditions[spec.kind] = {
+        ...dimensions,
+        bytes: bytes.byteLength,
+      };
+    } catch (error) {
+      const validationCode = (error: unknown) => {
+        const message = error instanceof Error ? error.message : "";
+        if (message.includes("maximum edge")) {
+          return "sidecar_exceeds_maximum_edge";
+        }
+        if (message.includes("dimensions")) {
+          return "sidecar_invalid_jpeg_dimensions";
+        }
+        return "sidecar_jpeg_decode_failed";
+      };
+      return {
+        photo,
+        status: "invalid_existing_rendition",
+        invalidKinds: [spec.kind],
+        invalidReasons: { [spec.kind]: validationCode(error) },
+      };
+    }
+  }
+  return { photo, ...structural, verifiedRenditions };
+}
+
+async function loadFreshInventory(
+  db: SqlTag,
+  adminClient: GardenSupabaseClient,
+): Promise<FreshInventory> {
+  const snapshot = await readDatabaseSnapshot(db);
+  let selected: ReturnType<typeof selectBackfillPhotos>;
+  try {
+    selected = selectBackfillPhotos(snapshot.manifest, VERIFIED_OWNER_ID);
+  } catch (error) {
+    throw new BackfillFailure(
+      error instanceof Error && error.message.includes("duplicate photo")
+        ? "owner_manifest_duplicate_record"
+        : "owner_manifest_scope_validation_failed",
+    );
+  }
+  if (selected.photos.length > MAX_MANIFEST_PHOTOS) {
+    throw new BackfillFailure("owner_photo_manifest_exceeds_safe_scan_limit");
+  }
+  if (
+    selected.photos.some((photo) =>
+      photo.owner_id !== VERIFIED_OWNER_ID ||
+      photo.upload_status !== "uploaded" ||
+      !BACKFILL_MEDIA_SCOPE_SET.has(photo.media_scope)
+    )
+  ) {
+    throw new BackfillFailure("owner_manifest_scope_validation_failed");
+  }
+  if (selected.photos.length !== (snapshot.statuses.uploaded ?? 0)) {
+    throw new BackfillFailure("uploaded_manifest_count_mismatch");
+  }
+
+  const storageObjectsByName = new Map(
+    snapshot.storageObjects
+      .filter((object) => typeof object.name === "string")
+      .map((object) => [object.name, object]),
   );
-  if (error) throw new BackfillFailure("storage_inventory_unavailable");
-  return inspectPhotoFolder(photo, data ?? []);
+  const entries = await mapWithConcurrency(
+    selected.photos,
+    INVENTORY_CONCURRENCY,
+    async (photo) =>
+      await inspectPhotoBytes(
+        adminClient,
+        photo,
+        folderObjects(photo, storageObjectsByName),
+      ),
+  );
+
+  const counts: InventoryCounts = {
+    uploaded: selected.photos.length,
+    pending: snapshot.statuses.pending ?? 0,
+    withOriginal:
+      entries.filter((entry) => entry.status !== "missing_original").length,
+    complete: entries.filter((entry) => entry.status === "complete").length,
+    eligible: entries.filter((entry) => entry.status === "needs_work").length,
+    missingBoth:
+      entries.filter((entry) =>
+        entry.status === "needs_work" && entry.missingKinds?.length === 2
+      ).length,
+    partial:
+      entries.filter((entry) =>
+        entry.status === "needs_work" && entry.missingKinds?.length === 1
+      ).length,
+    missingOriginal:
+      entries.filter((entry) => entry.status === "missing_original").length,
+    malformed:
+      entries.filter((entry) => entry.status === "invalid_existing_rendition")
+        .length,
+    otherStatus: Object.entries(snapshot.statuses)
+      .filter(([status]) => status !== "uploaded" && status !== "pending")
+      .reduce((total, [, count]) => total + count, 0),
+  };
+  return {
+    entries: entries.sort((left, right) =>
+      left.photo.id.localeCompare(right.photo.id)
+    ),
+    counts,
+    canonicalFingerprint: snapshot.canonicalFingerprint,
+  };
+}
+
+function inventoryResponse(counts: InventoryCounts) {
+  return {
+    uploaded_originals: counts.uploaded,
+    pending_excluded: counts.pending,
+    with_original: counts.withOriginal,
+    with_both_valid_renditions: counts.complete,
+    eligible_missing_renditions: counts.eligible,
+    missing_both_sidecars: counts.missingBoth,
+    partial_sidecar_pairs: counts.partial,
+    missing_original: counts.missingOriginal,
+    malformed_existing_renditions: counts.malformed,
+    unexpected_upload_statuses: counts.otherStatus,
+  };
+}
+
+function invalidInventoryDetail(entries: InventoryEntry[]) {
+  return entries.flatMap((entry) => {
+    if (
+      entry.status !== "missing_original" &&
+      entry.status !== "invalid_existing_rendition"
+    ) return [];
+    return [{
+      photo_id: entry.photo.id,
+      reason: entry.status,
+      invalid_kinds: entry.invalidKinds ?? [],
+      invalid_reasons: entry.invalidReasons ?? {},
+    }];
+  });
 }
 
 async function uploadIfMissing(
   adminClient: GardenSupabaseClient,
   photo: PhotoManifestEntry,
-  kind: string,
+  kind: "preview" | "display",
   bytes: Uint8Array,
 ) {
   const path = photoRenditionPath(photo.storage_path, kind);
@@ -160,20 +481,24 @@ async function uploadIfMissing(
   });
   if (!error) return;
 
-  // A concurrent invocation may have created this exact sidecar. Never
-  // overwrite it; accept the race only if Storage now reports a valid JPEG.
-  const current = await refreshFolderInventory(adminClient, photo);
-  if (
-    current.status === "complete" ||
-    (current.status === "needs_work" && !current.missingKinds?.includes(kind))
-  ) return;
-  throw new BackfillFailure(kind + "_upload_failed");
+  // A concurrent creator is accepted only after downloading and decoding the
+  // object. Existing bytes are never overwritten, even when malformed.
+  const current = await downloadStorageObject(adminClient, path);
+  if (!current) throw new BackfillFailure(kind + "_upload_failed");
+  try {
+    validatePhotoRendition(current, kind);
+  } catch {
+    throw new BackfillFailure(
+      kind + "_existing_rendition_invalid_not_overwritten",
+    );
+  }
 }
 
 async function processPhoto(
   adminClient: GardenSupabaseClient,
   photo: PhotoManifestEntry,
   inventory: InventoryEntry,
+  onWrite: () => void,
 ) {
   if (inventory.status === "missing_original") {
     throw new BackfillFailure("original_missing");
@@ -185,20 +510,16 @@ async function processPhoto(
     throw new BackfillFailure("photo_not_eligible");
   }
 
-  const { data: originalBlob, error } = await adminClient.storage.from(BUCKET)
-    .download(photo.storage_path);
-  if (error || !originalBlob) {
-    throw new BackfillFailure("original_download_failed");
-  }
-  const original = new Uint8Array(await originalBlob.arrayBuffer());
+  const original = await downloadStorageObject(adminClient, photo.storage_path);
+  if (!original) throw new BackfillFailure("original_download_failed");
   if (!original.byteLength) throw new BackfillFailure("original_empty");
+  const originalShaBefore = await sha256Hex(original);
   if (photo.checksum_sha256) {
     if (!/^[0-9a-f]{64}$/i.test(photo.checksum_sha256)) {
       throw new BackfillFailure("canonical_checksum_invalid");
     }
     if (
-      (await sha256Hex(original)).toLowerCase() !==
-        photo.checksum_sha256.toLowerCase()
+      originalShaBefore.toLowerCase() !== photo.checksum_sha256.toLowerCase()
     ) {
       throw new BackfillFailure("original_checksum_mismatch");
     }
@@ -208,7 +529,7 @@ async function processPhoto(
   const outputs = inventory.missingKinds.map((kind) => {
     try {
       return {
-        kind,
+        kind: kind as "preview" | "display",
         ...encodePhotoRendition(original, kind as "preview" | "display"),
       };
     } catch (error) {
@@ -225,21 +546,52 @@ async function processPhoto(
     }
   });
 
-  // Do not write either object until every missing rendition has encoded and
-  // validated. Partial Storage writes from transport failures remain resumable.
+  // Encode every missing sidecar before writing; upsert:false protects any
+  // object that appeared after inventory. No canonical row or original path
+  // is ever sent to a write API.
   for (const output of outputs) {
+    onWrite();
     await uploadIfMissing(adminClient, photo, output.kind, output.bytes);
   }
-  const afterUpload = await refreshFolderInventory(adminClient, photo);
-  if (afterUpload.status !== "complete") {
-    throw new BackfillFailure("rendition_post_upload_validation_failed");
+
+  const verified: Array<
+    { kind: string; width: number; height: number; bytes: number }
+  > = [];
+  for (const spec of PHOTO_RENDITION_SPECS) {
+    const path = photoRenditionPath(photo.storage_path, spec.kind);
+    const bytes = await downloadStorageObject(adminClient, path);
+    if (!bytes) {
+      throw new BackfillFailure("rendition_post_upload_download_failed");
+    }
+    let dimensions: { width: number; height: number };
+    try {
+      dimensions = validatePhotoRendition(
+        bytes,
+        spec.kind as "preview" | "display",
+      );
+    } catch {
+      throw new BackfillFailure("rendition_post_upload_validation_failed");
+    }
+    verified.push({ kind: spec.kind, ...dimensions, bytes: bytes.byteLength });
   }
-  return outputs.map(({ kind, width, height, bytes }) => ({
-    kind,
-    width,
-    height,
-    bytes: bytes.byteLength,
-  }));
+
+  const originalAfter = await downloadStorageObject(
+    adminClient,
+    photo.storage_path,
+  );
+  if (
+    !originalAfter ||
+    await sha256Hex(originalAfter) !== originalShaBefore
+  ) {
+    throw new BackfillFailure("original_sha256_changed");
+  }
+
+  return { renditions: verified, originalUnchanged: true };
+}
+
+function getConfiguredPhase(): "canary" | "resume" | null {
+  const configured = Deno.env.get(PHASE_ENV) ?? "canary";
+  return configured === "canary" || configured === "resume" ? configured : null;
 }
 
 Deno.serve(async (request) => {
@@ -254,14 +606,43 @@ Deno.serve(async (request) => {
     return json({ error: "method_not_allowed" }, 405, origin);
   }
 
-  const authorization = request.headers.get("Authorization");
-  if (!authorization?.startsWith("Bearer ")) {
-    return json({ error: "authentication_required" }, 401, origin);
+  // The high-entropy confirmation secret is the authorization gate. Validate
+  // it before reading project credentials, opening Postgres, querying either
+  // manifest, or creating the service-role Storage client.
+  const configuredConfirmation = Deno.env.get(CONFIRMATION_ENV) ?? "";
+  const suppliedConfirmation =
+    request.headers.get("x-garden-photo-backfill-confirmation") ?? "";
+  if (
+    !configuredConfirmation ||
+    !(await confirmationSecretMatches(
+      configuredConfirmation,
+      suppliedConfirmation,
+    ))
+  ) {
+    return json({ error: "administrative_confirmation_required" }, 403, origin);
   }
+
+  const phase = getConfiguredPhase();
+  if (!phase) return json({ error: "server_phase_invalid" }, 503, origin);
+
+  let rawBody: unknown;
+  try {
+    rawBody = await request.json();
+  } catch {
+    return json({ error: "invalid_request_body" }, 400, origin);
+  }
+  const input = parseBackfillRequest(rawBody, phase);
+  if (!input) {
+    return json({ error: "request_does_not_match_server_phase" }, 400, origin);
+  }
+
   const supabaseUrl = Deno.env.get("SUPABASE_URL") ?? "";
-  const anonKey = Deno.env.get("SUPABASE_ANON_KEY") ?? "";
   const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
-  if (!projectIsExpected(supabaseUrl) || !anonKey || !serviceRoleKey) {
+  const databaseUrl = Deno.env.get("SUPABASE_DB_URL") ?? "";
+  if (
+    !projectIsExpected(supabaseUrl) || !isPinnedDatabaseUrl(databaseUrl) ||
+    !serviceRoleKey
+  ) {
     return json(
       { error: "expected_project_or_server_configuration_unavailable" },
       503,
@@ -269,113 +650,157 @@ Deno.serve(async (request) => {
     );
   }
 
-  const userClient = createClient(supabaseUrl, anonKey, {
-    global: { headers: { Authorization: authorization } },
-    auth: { persistSession: false, autoRefreshToken: false },
-  });
-  const token = authorization.slice("Bearer ".length);
-  const { data: userData, error: userError } = await userClient.auth.getUser(
-    token,
-  );
-  if (userError || userData.user?.id !== VERIFIED_OWNER_ID) {
-    return json({ error: "verified_owner_only" }, 403, origin);
-  }
-
-  const configuredConfirmation = Deno.env.get(CONFIRMATION_ENV) ?? "";
-  const suppliedConfirmation =
-    request.headers.get("x-garden-photo-backfill-confirmation") ?? "";
-  if (
-    !configuredConfirmation ||
-    !(await sameSecret(configuredConfirmation, suppliedConfirmation))
-  ) {
-    return json({ error: "administrative_confirmation_required" }, 403, origin);
-  }
-
-  let body: { action?: unknown; cursor?: unknown; limit?: unknown };
-  try {
-    body = await request.json() as typeof body;
-  } catch {
-    return json({ error: "invalid_request_body" }, 400, origin);
-  }
-  if (body.action !== REQUIRED_CONFIRMATION) {
-    return json({ error: "explicit_backfill_action_required" }, 400, origin);
-  }
-  if (
-    body.cursor !== undefined && body.cursor !== null && !isUuid(body.cursor)
-  ) {
-    return json({ error: "cursor_must_be_a_photo_uuid" }, 400, origin);
-  }
-  const limit = body.limit === undefined ? DEFAULT_BATCH_SIZE : body.limit;
-  if (
-    typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 ||
-    limit > MAX_BATCH_SIZE
-  ) {
-    return json({ error: "limit_must_be_between_1_and_3" }, 400, origin);
-  }
-
+  // Privileged clients are intentionally created only after the secret gate.
   const adminClient = createClient(supabaseUrl, serviceRoleKey, {
     auth: { persistSession: false, autoRefreshToken: false },
   }) as GardenSupabaseClient;
+  const db = postgres(databaseUrl, {
+    prepare: false,
+    max: 1,
+    connect_timeout: 10,
+    idle_timeout: 2,
+    ssl: "require",
+  }) as unknown as SqlTag;
+  let writesStarted = false;
+
   try {
-    // This narrow owner-scoped RPC returns only uploaded photo choices; unlike
-    // the full owner export, it does not load unrelated gardens/events here.
-    const { data: homeMedia, error: mediaError } = await userClient.rpc(
-      "garden_get_home_media",
-    );
-    if (mediaError || !homeMedia || typeof homeMedia !== "object") {
+    try {
+      await initializePhotoRenditionEncoder();
+    } catch {
       return json(
-        { error: "owner_uploaded_photo_list_unavailable" },
+        { error: "image_decoder_initialization_failed" },
         503,
         origin,
       );
     }
-    const rawManifest =
-      (homeMedia as Record<string, unknown>).home_hero_choices;
-    const selected = selectBackfillPhotos(rawManifest, VERIFIED_OWNER_ID);
-    if (selected.photos.length > MAX_MANIFEST_PHOTOS) {
+
+    let before: FreshInventory;
+    try {
+      // Fresh read-only manifest, Storage inventory, and canonical snapshot
+      // precede every write in both phases.
+      before = await loadFreshInventory(db, adminClient);
+    } catch (error) {
       return json(
-        { error: "owner_photo_manifest_exceeds_safe_scan_limit" },
-        413,
+        {
+          error: error instanceof BackfillFailure
+            ? error.code
+            : "backfill_inventory_failed",
+          writes_started: false,
+        },
+        503,
         origin,
       );
     }
 
-    // Scan only folders named by the owner-scoped canonical manifest. If any
-    // listing fails, abort before writing any sidecars.
-    const scanned = await mapWithConcurrency(
-      selected.photos,
-      LIST_CONCURRENCY,
-      async (photo): Promise<InventoryEntry> => {
-        const result = await refreshFolderInventory(adminClient, photo);
-        return { photo, ...result };
-      },
+    const baselineSafe = phase === "canary"
+      ? canaryBaselineMatches(before.counts)
+      : resumeBaselineIsSafe(before.counts);
+    const attention = invalidInventoryDetail(before.entries);
+    if (!baselineSafe || attention.length > 0) {
+      return json(
+        {
+          error: phase === "canary"
+            ? "canary_baseline_unexpected"
+            : "resume_inventory_unexpected",
+          inventory: inventoryResponse(before.counts),
+          attention,
+          writes_started: false,
+        },
+        409,
+        origin,
+      );
+    }
+
+    const candidates = before.entries.filter((entry) =>
+      entry.status === "needs_work"
     );
-    const candidates = scanned
-      .filter((entry) => entry.status !== "complete")
-      .sort((left, right) => left.photo.id.localeCompare(right.photo.id));
-    const skipped = scanned.filter((entry) =>
-      entry.status === "complete"
-    ).length;
-    const cursor = typeof body.cursor === "string"
-      ? body.cursor.toLowerCase()
-      : null;
-    const afterCursor = cursor
-      ? candidates.filter((entry) => entry.photo.id.localeCompare(cursor) > 0)
-      : candidates;
-    const batch = afterCursor.slice(0, limit);
-    const failures: Array<{ photo_id: string; code: string }> = [];
-    const completed: Array<{ photo_id: string; renditions: unknown[] }> = [];
-    let nextCursor = cursor;
+    if (phase === "canary" && candidates.length === 0) {
+      return json(
+        {
+          error: "canary_has_no_eligible_photo",
+          inventory: inventoryResponse(before.counts),
+          writes_started: false,
+        },
+        409,
+        origin,
+      );
+    }
+
+    if (phase === "resume" && input.cursor) {
+      const cursorEntry = before.entries.find((entry) =>
+        entry.photo.id.toLowerCase() === input.cursor
+      );
+      if (!cursorEntry || cursorEntry.status !== "complete") {
+        return json(
+          {
+            error: "resume_cursor_not_a_completed_owner_photo",
+            inventory: inventoryResponse(before.counts),
+            writes_started: false,
+          },
+          409,
+          origin,
+        );
+      }
+      if (
+        candidates.some((entry) =>
+          entry.photo.id.localeCompare(input.cursor!) <= 0
+        )
+      ) {
+        return json(
+          {
+            error: "unresolved_photos_exist_before_resume_cursor",
+            inventory: inventoryResponse(before.counts),
+            writes_started: false,
+          },
+          409,
+          origin,
+        );
+      }
+    }
+
+    const eligibleAfterCursor = candidates.filter((entry) =>
+      !input.cursor || entry.photo.id.localeCompare(input.cursor) > 0
+    );
+    const batch = phase === "canary"
+      ? eligibleAfterCursor.slice(0, 1)
+      : eligibleAfterCursor.slice(0, Math.min(input.limit, MAX_BATCH_SIZE));
+
+    const completed: Array<{
+      photo_id: string;
+      renditions: Array<
+        { kind: string; width: number; height: number; bytes: number }
+      >;
+      original_unchanged: boolean;
+    }> = [];
+    const failures: Array<{ photo_id: string; reason: string }> = [];
+    let nextCursor = input.cursor;
 
     for (const entry of batch) {
       try {
-        const renditions = await processPhoto(adminClient, entry.photo, entry);
-        completed.push({ photo_id: entry.photo.id, renditions });
+        const result = await processPhoto(
+          adminClient,
+          entry.photo,
+          entry,
+          () => {
+            writesStarted = true;
+          },
+        );
+
+        // Compare immediately after each photo, before starting another write.
+        const canonicalFingerprint = await readCanonicalFingerprint(db);
+        if (canonicalFingerprint !== before.canonicalFingerprint) {
+          throw new BackfillFailure("canonical_photo_or_event_data_changed");
+        }
+        completed.push({
+          photo_id: entry.photo.id,
+          renditions: result.renditions,
+          original_unchanged: result.originalUnchanged,
+        });
         nextCursor = entry.photo.id;
       } catch (error) {
         failures.push({
           photo_id: entry.photo.id,
-          code: error instanceof BackfillFailure
+          reason: error instanceof BackfillFailure
             ? error.code
             : "photo_processing_failed",
         });
@@ -383,51 +808,131 @@ Deno.serve(async (request) => {
       }
     }
 
-    const remaining = Math.max(0, candidates.length - completed.length);
-    const hasMoreAfterCursor = nextCursor
-      ? candidates.some((entry) =>
-        entry.photo.id.localeCompare(nextCursor!) > 0
-      )
-      : candidates.length > 0;
+    let after: FreshInventory;
+    try {
+      after = await loadFreshInventory(db, adminClient);
+    } catch (error) {
+      return json(
+        {
+          error: error instanceof BackfillFailure
+            ? error.code
+            : "post_batch_inventory_failed",
+          writes_started: writesStarted,
+          processed: completed.length,
+          failures,
+        },
+        503,
+        origin,
+      );
+    }
+
+    if (after.canonicalFingerprint !== before.canonicalFingerprint) {
+      return json(
+        {
+          error: "canonical_photo_or_event_data_changed",
+          writes_started: writesStarted,
+          processed: completed.length,
+          inventory_before: inventoryResponse(before.counts),
+          inventory_after: inventoryResponse(after.counts),
+        },
+        409,
+        origin,
+      );
+    }
+
+    const afterAttention = invalidInventoryDetail(after.entries);
+    const afterBaselineSafe = phase === "canary"
+      ? canaryAfterBaselineMatches(after.counts)
+      : resumeBaselineIsSafe(after.counts);
+    if (
+      failures.length > 0 || !afterBaselineSafe || afterAttention.length > 0
+    ) {
+      return json(
+        {
+          error: failures.length > 0
+            ? "photo_processing_failed"
+            : "post_batch_inventory_unexpected",
+          writes_started: writesStarted,
+          processed: completed.length,
+          failed: failures.length,
+          failures,
+          inventory_after: inventoryResponse(after.counts),
+          attention: afterAttention,
+        },
+        failures.length > 0 ? 503 : 409,
+        origin,
+      );
+    }
+
+    const remainingAfterCursor = after.entries.some((entry) =>
+      entry.status === "needs_work" &&
+      (!nextCursor || entry.photo.id.localeCompare(nextCursor) > 0)
+    );
     return json(
       {
-        inventory: {
-          uploaded_manifest_photos: selected.photos.length,
-          pending_filtered_by_owner_rpc: true,
-          with_original: scanned.filter((entry) =>
-            entry.status !== "missing_original"
-          ).length,
-          already_had_both_valid_renditions: skipped,
-          missing_original: scanned.filter((entry) =>
-            entry.status === "missing_original"
-          ).length,
-          invalid_existing_rendition: scanned.filter((entry) =>
-            entry.status === "invalid_existing_rendition"
-          ).length,
-          needing_work_or_attention: candidates.length,
-        },
+        phase,
+        project_ref: EXPECTED_PROJECT_REF,
+        inventory_before: inventoryResponse(before.counts),
+        inventory_after: inventoryResponse(after.counts),
         processed: completed.length,
-        skipped,
+        skipped_as_already_valid: before.counts.complete,
+        newly_completed: completed.length,
         failed: failures.length,
         failures,
-        remaining,
+        remaining: after.counts.eligible,
         next_cursor: nextCursor,
-        has_more_after_cursor: hasMoreAfterCursor,
-        restart_without_cursor_to_retry_earlier_failures: remaining > 0 &&
-          !hasMoreAfterCursor,
+        has_more_after_cursor: remainingAfterCursor,
+        canary_verified: phase === "canary" && failures.length === 0 &&
+          completed.length === 1 && after.counts.complete === 114 &&
+          after.counts.eligible === 110,
+        originals_unchanged: completed.every((photo) =>
+          photo.original_unchanged
+        ),
+        canary_original_unchanged: phase === "canary" &&
+          completed.length === 1 && completed[0]!.original_unchanged,
+        canonical_photos_events_unchanged: true,
         completed_photos: completed,
+        writes_started: writesStarted,
       },
       200,
       origin,
     );
   } catch (error) {
-    const code = error instanceof BackfillFailure
-      ? error.code
-      : error instanceof Error && error.message.includes("fixed owner scope")
-      ? "owner_manifest_scope_validation_failed"
-      : error instanceof Error && error.message.includes("duplicate photo")
-      ? "owner_manifest_duplicate_record"
-      : "backfill_inventory_failed";
-    return json({ error: code, writes_started: false }, 503, origin);
+    return json(
+      {
+        error: error instanceof BackfillFailure
+          ? error.code
+          : "backfill_execution_failed",
+        writes_started: writesStarted,
+      },
+      503,
+      origin,
+    );
+  } finally {
+    await db.end({ timeout: 5 }).catch(() => undefined);
   }
 });
+
+async function readCanonicalFingerprint(db: SqlTag) {
+  try {
+    return await db.begin(async (transaction) => {
+      await transaction`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`;
+      const photos = await transaction`
+        select coalesce(jsonb_agg(to_jsonb(p) order by p.id), '[]'::jsonb) as rows
+        from garden.photos p
+        where p.owner_id = ${VERIFIED_OWNER_ID}::uuid
+      `;
+      const events = await transaction`
+        select coalesce(jsonb_agg(to_jsonb(e) order by e.id), '[]'::jsonb) as rows
+        from garden.events e
+        where e.owner_id = ${VERIFIED_OWNER_ID}::uuid
+      `;
+      return await sha256Json({
+        photos: photos[0]?.rows ?? [],
+        events: events[0]?.rows ?? [],
+      });
+    });
+  } catch {
+    throw new BackfillFailure("canonical_photo_event_verification_unavailable");
+  }
+}

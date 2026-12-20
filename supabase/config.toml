@@ -138,10 +138,11 @@ verify_jwt = false
 [functions.garden-ai]
 verify_jwt = true
 
-# Temporary, owner-pinned administrative image backfill. The function also
-# requires the verified owner JWT and a deployment-only confirmation secret.
+# Temporary, owner-pinned administrative image backfill. JWT verification is
+# disabled because this one-time tool is not a user endpoint; the function
+# validates its high-entropy deployment secret before any privileged I/O.
 [functions.garden-photo-rendition-backfill]
-verify_jwt = true
+verify_jwt = false
 
 # Image transformation API is available to Supabase Pro plan.
 # [storage.image_transformation]
